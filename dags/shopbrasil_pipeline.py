@@ -1,5 +1,8 @@
+import json
 import logging
 import math
+import os
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -11,10 +14,92 @@ from airflow.providers.postgres.hooks.postgres import PostgresHook
 from airflow.utils.context import Context
 
 BRASILIA = pendulum.timezone("America/Sao_Paulo")
-API_URL = "https://fakestoreapi.com/products"
+API_BASE_URL = "https://fakestoreapi.com"
 POSTGRES_CONN_ID = "shopbrasil_postgres"
 STAGING_TABLE = "catalog_products_staging"
+RAW_TABLES = {
+    "users": "api_users",
+    "products": "api_products",
+    "carts": "api_carts",
+}
+CAPTURE_DELAY_SECONDS = float(os.getenv("CAPTURE_DELAY_SECONDS", "20"))
 logger = logging.getLogger(__name__)
+
+if CAPTURE_DELAY_SECONDS < 0:
+    raise ValueError("CAPTURE_DELAY_SECONDS não pode ser negativo.")
+
+
+def fetch_api_records(resource: str) -> list[dict[str, Any]]:
+    response = requests.get(f"{API_BASE_URL}/{resource}", timeout=(5, 30))
+    response.raise_for_status()
+    records = response.json()
+    if not isinstance(records, list) or not records:
+        raise ValueError(f"A API não retornou uma lista válida para {resource}.")
+
+    record_ids = set()
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError(f"Registro inválido em {resource}: {record!r}")
+        record_id = record.get("id")
+        if isinstance(record_id, bool) or not isinstance(record_id, int):
+            raise ValueError(f"ID inválido em {resource}: {record_id!r}")
+        if record_id in record_ids:
+            raise ValueError(f"ID duplicado em {resource}: {record_id}")
+        record_ids.add(record_id)
+    return records
+
+
+def persist_raw_records(
+    resource: str, run_id: str, records: list[dict[str, Any]]
+) -> None:
+    table_name = RAW_TABLES[resource]
+    connection = PostgresHook(postgres_conn_id=POSTGRES_CONN_ID).get_conn()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {table_name} (
+                    run_id TEXT NOT NULL,
+                    record_id BIGINT NOT NULL,
+                    payload JSONB NOT NULL,
+                    fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (run_id, record_id)
+                )
+                """
+            )
+            cursor.executemany(
+                f"""
+                INSERT INTO {table_name} (run_id, record_id, payload)
+                VALUES (%s, %s, %s::jsonb)
+                ON CONFLICT (run_id, record_id) DO UPDATE SET
+                    payload = EXCLUDED.payload,
+                    fetched_at = NOW()
+                """,
+                [
+                    (run_id, record["id"], json.dumps(record))
+                    for record in records
+                ],
+            )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        logger.exception("Falha ao armazenar dados brutos de %s.", resource)
+        raise
+    finally:
+        connection.close()
+
+
+def capture_raw_resource(resource: str) -> dict[str, Any]:
+    if CAPTURE_DELAY_SECONDS:
+        time.sleep(CAPTURE_DELAY_SECONDS)
+    records = fetch_api_records(resource)
+    run_id = get_current_context()["run_id"]
+    persist_raw_records(resource, run_id, records)
+    return {
+        "run_id": run_id,
+        "record_count": len(records),
+        "table": RAW_TABLES[resource],
+    }
 
 
 def alert_on_failure(context: Context) -> None:
@@ -59,8 +144,16 @@ def log_success(context: Context) -> None:
 def shopbrasil_pipeline():
     @task_group(group_id="ingestao")
     def ingestao():
+        @task(task_id="capturar_usuarios", retries=3)
+        def capturar_usuarios() -> dict[str, Any]:
+            return capture_raw_resource("users")
+
+        @task(task_id="capturar_carrinhos", retries=3)
+        def capturar_carrinhos() -> dict[str, Any]:
+            return capture_raw_resource("carts")
+
         @task(
-            task_id="buscar_produtos",
+            task_id="capturar_produtos",
             retries=4,
             retry_delay=timedelta(minutes=1),
             retry_exponential_backoff=True,
@@ -71,22 +164,15 @@ def shopbrasil_pipeline():
         )
         def buscar_produtos() -> dict[str, Any]:
             try:
-                response = requests.get(API_URL, timeout=(5, 30))
-                response.raise_for_status()
-                products = response.json()
-                if not isinstance(products, list):
-                    raise ValueError("A API não retornou uma lista de produtos.")
+                if CAPTURE_DELAY_SECONDS:
+                    time.sleep(CAPTURE_DELAY_SECONDS)
+                products = fetch_api_records("products")
 
                 normalized = []
-                product_ids = set()
                 for product in products:
-                    if not isinstance(product, dict):
-                        raise ValueError(f"Produto com schema inválido: {product!r}")
                     price = product.get("price")
                     if (
-                        isinstance(product.get("id"), bool)
-                        or not isinstance(product.get("id"), int)
-                        or not isinstance(product.get("title"), str)
+                        not isinstance(product.get("title"), str)
                         or not product["title"].strip()
                         or not isinstance(product.get("category"), str)
                         or not product["category"].strip()
@@ -95,9 +181,6 @@ def shopbrasil_pipeline():
                         or not math.isfinite(price)
                     ):
                         raise ValueError(f"Produto com schema inválido: {product!r}")
-                    if product["id"] in product_ids:
-                        raise ValueError(f"ID de produto duplicado: {product['id']}")
-                    product_ids.add(product["id"])
                     normalized.append(
                         {
                             "id": product["id"],
@@ -111,6 +194,7 @@ def shopbrasil_pipeline():
                     raise ValueError("A API retornou um catálogo vazio.")
 
                 run_id = get_current_context()["run_id"]
+                persist_raw_records("products", run_id, products)
                 connection = PostgresHook(
                     postgres_conn_id=POSTGRES_CONN_ID
                 ).get_conn()
@@ -198,6 +282,8 @@ def shopbrasil_pipeline():
                 raise ValueError("Nenhuma categoria foi encontrada no catálogo.")
             return categories
 
+        capturar_usuarios()
+        capturar_carrinhos()
         return validar_produtos(buscar_produtos())
 
     @task_group(group_id="analise")
